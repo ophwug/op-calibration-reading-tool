@@ -1,6 +1,6 @@
-import { findCalibrationMessages, findDeviceType, type CalibrationMessage, type DeviceType } from "./capnp";
+import { findCalibrationMessages, findDeviceType, readRouteStartCameraOffset, type CalibrationMessage, type DeviceType } from "./capnp";
 import { decompressLog } from "./decompress";
-import { isInvalidCalibration } from "./format";
+import { cameraOffsetWarning, isInvalidCalibration } from "./format";
 import {
   fetchRouteFiles,
   fetchRouteInfo,
@@ -22,6 +22,7 @@ export interface ScanProgress {
 export interface CalibrationScanResult {
   routeName: string;
   routeInfo: RouteInfo | null;
+  routeStartCameraOffset: number | null;
   logUrl: string | null;
   logSource: "qlogs" | "rlogs";
   segment: number | null;
@@ -66,6 +67,7 @@ interface RouteLogContext {
 interface LogSegmentScan {
   calibrationMessages: CalibrationMessage[];
   deviceType: DeviceType | null;
+  routeStartCameraOffset: number | null;
 }
 
 export async function scanRouteForFirstValidCalibration(
@@ -80,6 +82,7 @@ export async function scanRouteForFirstValidCalibration(
     throw new Error(`Segment ${context.requestedSegment} does not have an uploaded ${logFileKind(context.source)}.`);
   }
   let decodedSegments = 0;
+  let routeStartCameraOffset: number | null = null;
   const readFailures: LogReadFailure[] = [];
 
   for (let index = 0; index < logUrls.length; index += 1) {
@@ -91,6 +94,7 @@ export async function scanRouteForFirstValidCalibration(
       const segmentScan = await downloadLogSegmentScan(logUrl, segment, index, logUrls.length, context.source, onProgress);
       calibrationMessages = segmentScan.calibrationMessages;
       deviceType = segmentScan.deviceType;
+      routeStartCameraOffset ??= segmentScan.routeStartCameraOffset;
       decodedSegments += 1;
     } catch (error) {
       const failure = { logUrl, segment, message: readableLogError(error) };
@@ -114,6 +118,7 @@ export async function scanRouteForFirstValidCalibration(
         return {
           routeName: context.routeName,
           routeInfo: context.routeInfo,
+          routeStartCameraOffset,
           logUrl,
           logSource: context.source,
           segment,
@@ -137,6 +142,7 @@ export async function scanRouteForFirstValidCalibration(
         return {
           routeName: context.routeName,
           routeInfo: context.routeInfo,
+          routeStartCameraOffset,
           logUrl,
           logSource: context.source,
           segment,
@@ -160,6 +166,7 @@ export async function scanRouteForFirstValidCalibration(
       return {
         routeName: context.routeName,
         routeInfo: context.routeInfo,
+        routeStartCameraOffset,
         logUrl,
         logSource: context.source,
         segment,
@@ -180,11 +187,15 @@ export async function scanRouteForFirstValidCalibration(
     throw new Error(
       withMissingCalibrationHint(
         `Decoded ${decodedSegments} uploaded ${logFileKind(context.source)} segment(s) and skipped ${readFailures.length} unreadable segment(s), but found no valid liveCalibration messages.`,
+        routeStartCameraOffset,
       ),
     );
   }
   throw new Error(
-    withMissingCalibrationHint(`Scanned ${decodedSegments} uploaded ${logFileKind(context.source)} segment(s), but found no valid liveCalibration messages.`),
+    withMissingCalibrationHint(
+      `Scanned ${decodedSegments} uploaded ${logFileKind(context.source)} segment(s), but found no valid liveCalibration messages.`,
+      routeStartCameraOffset,
+    ),
   );
 }
 
@@ -196,6 +207,7 @@ export async function scanRouteForInvalidCalibration(
   let firstValid: CalibrationScanMessage | null = null;
   let lastValid: CalibrationScanMessage | null = null;
   let decodedSegments = 0;
+  let routeStartCameraOffset: number | null = null;
   const readFailures: LogReadFailure[] = [];
 
   for (let index = 0; index < context.logUrls.length; index += 1) {
@@ -206,6 +218,7 @@ export async function scanRouteForInvalidCalibration(
       const segmentScan = await downloadLogSegmentScan(logUrl, segment, index, context.logUrls.length, context.source, onProgress);
       calibrationMessages = segmentScan.calibrationMessages;
       context.routeInfo = routeInfoWithDeviceType(context.routeInfo, context.routeName, segmentScan.deviceType);
+      routeStartCameraOffset ??= segmentScan.routeStartCameraOffset;
       decodedSegments += 1;
     } catch (error) {
       const failure = { logUrl, segment, message: readableLogError(error) };
@@ -228,6 +241,7 @@ export async function scanRouteForInvalidCalibration(
       return {
         routeName: context.routeName,
         routeInfo: context.routeInfo,
+        routeStartCameraOffset,
         logUrl,
         logSource: context.source,
         segment,
@@ -262,6 +276,7 @@ export async function scanRouteForInvalidCalibration(
     return {
       routeName: context.routeName,
       routeInfo: context.routeInfo,
+      routeStartCameraOffset,
       logUrl: firstValid.logUrl,
       logSource: context.source,
       segment: firstValid.segment,
@@ -284,12 +299,14 @@ export async function scanRouteForInvalidCalibration(
     throw new Error(
       withMissingCalibrationHint(
         `Decoded ${decodedSegments} uploaded ${logFileKind(context.source)} segment(s) and skipped ${readFailures.length} unreadable segment(s), but found no invalid or valid liveCalibration messages.`,
+        routeStartCameraOffset,
       ),
     );
   }
   throw new Error(
     withMissingCalibrationHint(
       `Scanned ${decodedSegments} uploaded ${logFileKind(context.source)} segment(s), but found no invalid or valid liveCalibration messages.`,
+      routeStartCameraOffset,
     ),
   );
 }
@@ -345,6 +362,7 @@ async function downloadLogSegmentScan(
   return {
     calibrationMessages: findCalibrationMessages(decompressed, (calibration) => calibration.rpyCalib.length === 3),
     deviceType: findDeviceType(decompressed),
+    routeStartCameraOffset: readRouteStartCameraOffset(decompressed),
   };
 }
 
@@ -368,7 +386,9 @@ function readableLogError(error: unknown): string {
   return message;
 }
 
-function withMissingCalibrationHint(message: string): string {
+function withMissingCalibrationHint(message: string, routeStartCameraOffset: number | null): string {
+  const warning = cameraOffsetWarning(routeStartCameraOffset);
+  if (warning) return `${message} ${warning} Check the device's CameraOffset setting while parked.`;
   return `${message} This usually means calibrationd did not publish on this drive. Possible causes include dashcam-only/no-control mode, a comma 3 on a CAN-FD car, or an incorrect or bad harness connection.`;
 }
 

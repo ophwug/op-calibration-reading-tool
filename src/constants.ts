@@ -6,6 +6,8 @@ export const COMMA_DEVICE_MOUNT_INSTALLATION_SEARCH_URL = "https://www.youtube.c
 export const COMMA_REPLACEMENT_MOUNTS_URL = "https://comma.ai/shop/replacement-mounts";
 export const REPLACEMENT_MOUNT_ADHESIVE_URL = "https://amzn.to/4xykPWB";
 export const COMMA_JWT_PORTAL_URL = "https://jwt.comma.ai/";
+export const SUNNYPILOT_CAMERA_OFFSET_LIMIT_METERS = 0.35;
+export const SUNNYPILOT_CAMERA_OFFSET_REPORT_URL = "https://www.reddit.com/r/Comma_ai/comments/1y87wts/comma_3x_keeps_reporting_42_yaw_after/";
 
 export const OPENPILOT_MASTER_SOURCES = {
   calibrationd:

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CalibrationMessage } from "./capnp";
-import { findCalibrationMessages, findDeviceType } from "./capnp";
+import { findCalibrationMessages, findDeviceType, readRouteStartCameraOffset } from "./capnp";
 import { decompressLog } from "./decompress";
 import { scanRouteForFirstValidCalibration, scanRouteForInvalidCalibration } from "./scan";
 
@@ -13,6 +13,7 @@ vi.mock("./decompress", () => ({
 
 vi.mock("./capnp", () => ({
   findDeviceType: vi.fn(() => "mici"),
+  readRouteStartCameraOffset: vi.fn(() => 4),
   findCalibrationMessages: vi.fn(() => [
     {
       logMonoTime: 1n,
@@ -31,6 +32,7 @@ vi.mock("./capnp", () => ({
 describe("full route scan", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(readRouteStartCameraOffset).mockReturnValue(4);
     vi.mocked(findCalibrationMessages).mockReturnValue([
       {
         logMonoTime: 1n,
@@ -76,6 +78,7 @@ describe("full route scan", () => {
       },
     ]);
     expect(result.routeInfo?.deviceType).toBe("mici");
+    expect(result.routeStartCameraOffset).toBe(4);
     expect(result.qcameraPreview).toMatchObject({
       logUrl: "https://example.test/route/1/qcamera.ts",
       reason: "unreadable-segment",
@@ -89,6 +92,7 @@ describe("full route scan", () => {
 describe("quick route scan", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(readRouteStartCameraOffset).mockReturnValue(null);
     vi.mocked(findCalibrationMessages).mockReturnValue([]);
     vi.stubGlobal(
       "fetch",
@@ -110,14 +114,22 @@ describe("quick route scan", () => {
 
   it("reports unreadable segments clearly when no valid calibration is found", async () => {
     await expect(scanRouteForFirstValidCalibration("test|route", () => {})).rejects.toThrow(
-      "Decoded 1 uploaded qlog segment(s) and skipped 1 unreadable segment(s), but found no valid liveCalibration messages. This usually means calibrationd did not publish on this drive. Possible causes include dashcam-only/no-control mode, a comma 3 on a CAN-FD car, or an incorrect or bad harness connection.",
+      "Decoded 1 uploaded qlog segment(s) and skipped 1 unreadable segment(s), but found no valid liveCalibration messages. This usually means calibrationd did not publish on this drive.",
     );
 
     expect(decompressLog).toHaveBeenCalledTimes(2);
   });
 
+  it("reports an out-of-range camera offset even without a valid calibration", async () => {
+    vi.mocked(readRouteStartCameraOffset).mockReturnValue(4);
+    await expect(scanRouteForFirstValidCalibration("test|route", () => {})).rejects.toThrow(
+      "Decoded 1 uploaded qlog segment(s) and skipped 1 unreadable segment(s), but found no valid liveCalibration messages. CameraOffset was 4 m at route start",
+    );
+  });
+
   it("scans only an explicitly selected segment", async () => {
     vi.mocked(decompressLog).mockImplementation((bytes) => bytes);
+    vi.mocked(readRouteStartCameraOffset).mockReturnValue(0);
     vi.mocked(findCalibrationMessages).mockReturnValue([
       {
         logMonoTime: 1n,
@@ -135,6 +147,7 @@ describe("quick route scan", () => {
     const result = await scanRouteForFirstValidCalibration("test|route/1", () => {});
 
     expect(result.segment).toBe(1);
+    expect(result.routeStartCameraOffset).toBe(0);
     expect(result.resultType).toBe("valid");
     expect(result.reason).toBe("no-invalid-found");
     expect(result.scannedSegments).toBe(1);

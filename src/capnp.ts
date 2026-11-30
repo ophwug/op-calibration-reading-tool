@@ -41,6 +41,8 @@ const EVENT_POINTER_FIELD_0 = 0;
 const INIT_DATA_UNION_TAG = 0;
 const DEVICE_STATE_UNION_TAG = 5;
 const INIT_DATA_DEVICE_TYPE_BYTE_OFFSET = 0;
+// InitData.params @17 has 14 preceding pointer fields in the wire layout.
+const INIT_DATA_PARAMS_POINTER = 14;
 const DEVICE_STATE_DEVICE_TYPE_BYTE_OFFSET = 82;
 const LIVE_CALIBRATION_STATUS_BYTE_OFFSET = 2;
 const LIVE_CALIBRATION_CAL_PERC_BYTE_OFFSET = 1;
@@ -125,6 +127,47 @@ export function findDeviceType(bytes: Uint8Array): DeviceType | null {
   return null;
 }
 
+export function readRouteStartCameraOffset(bytes: Uint8Array): number | null {
+  const segments = readMessages(bytes).next().value;
+  if (!segments?.length) return null;
+  const root = readStructPointer(segments, 0, segments[0].offset);
+  if (!root || root.dataWords < 2 || root.pointerCount === 0 ||
+      getUint16(root, EVENT_UNION_TAG_BYTE_OFFSET) !== INIT_DATA_UNION_TAG) return null;
+  const initData = readStructPointer(segments, root.segmentIndex, pointerFieldOffset(root, EVENT_POINTER_FIELD_0));
+  if (!initData || initData.pointerCount <= INIT_DATA_PARAMS_POINTER) return null;
+  const params = readStructPointer(segments, initData.segmentIndex, pointerFieldOffset(initData, INIT_DATA_PARAMS_POINTER));
+  if (!params || params.pointerCount === 0) return null;
+
+  const entries = readListPointer(segments, params.segmentIndex, pointerFieldOffset(params, 0));
+  if (!entries || entries.elementSize !== 7 ||
+      !containsBytes(entries.segment, entries.offset, (entries.elementCount + 1) * WORD_SIZE)) return null;
+  const tag = readUint64(entries.segment.bytes, entries.offset);
+  const entryCount = Number((tag >> 2n) & 0x3fffffffn);
+  const dataWords = Number((tag >> 32n) & 0xffffn);
+  const pointerCount = Number(tag >> 48n);
+  const entryWords = dataWords + pointerCount;
+  if ((tag & 3n) !== 0n || pointerCount < 2 || entryCount * entryWords > entries.elementCount) return null;
+
+  for (let index = 0; index < entryCount; index += 1) {
+    const keyPointer = entries.offset + (1 + index * entryWords + dataWords) * WORD_SIZE;
+    const key = readByteList(segments, entries.segmentIndex, keyPointer, 13);
+    if (key !== "CameraOffset\0") continue;
+
+    const value = readByteList(segments, entries.segmentIndex, keyPointer + WORD_SIZE, 64)?.trim();
+    if (!value || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value)) return null;
+    const offset = Number(value);
+    return Number.isFinite(offset) ? offset : null;
+  }
+  return null;
+}
+
+function readByteList(segments: SegmentData[], segmentIndex: number, pointerOffset: number, maxBytes: number): string | null {
+  const list = readListPointer(segments, segmentIndex, pointerOffset);
+  if (!list || list.elementSize !== 2 || list.elementCount > maxBytes ||
+      !containsBytes(list.segment, list.offset, list.elementCount)) return null;
+  return String.fromCharCode(...list.segment.bytes.subarray(list.offset, list.offset + list.elementCount));
+}
+
 export function readLiveCalibrationMessage(segments: SegmentData[]): CalibrationMessage | null {
   if (segments.length === 0) return null;
   const root = readStructPointer(segments, 0, segments[0].offset);
@@ -143,10 +186,10 @@ export function readLiveCalibrationMessage(segments: SegmentData[]): Calibration
     statusName: CALIBRATION_STATUS_NAMES[status] ?? `unknown (${status})`,
     calPerc: getInt8(liveCalibration, LIVE_CALIBRATION_CAL_PERC_BYTE_OFFSET),
     validBlocks: getInt32(liveCalibration, LIVE_CALIBRATION_VALID_BLOCKS_BYTE_OFFSET),
-    rpyCalib: readFloat32List(liveCalibration, LIVE_CALIBRATION_POINTER_FIELDS.rpyCalib),
-    rpyCalibSpread: readFloat32List(liveCalibration, LIVE_CALIBRATION_POINTER_FIELDS.rpyCalibSpread),
-    wideFromDeviceEuler: readFloat32List(liveCalibration, LIVE_CALIBRATION_POINTER_FIELDS.wideFromDeviceEuler),
-    height: readFloat32List(liveCalibration, LIVE_CALIBRATION_POINTER_FIELDS.height),
+    rpyCalib: readFloat32List(segments, liveCalibration, LIVE_CALIBRATION_POINTER_FIELDS.rpyCalib),
+    rpyCalibSpread: readFloat32List(segments, liveCalibration, LIVE_CALIBRATION_POINTER_FIELDS.rpyCalibSpread),
+    wideFromDeviceEuler: readFloat32List(segments, liveCalibration, LIVE_CALIBRATION_POINTER_FIELDS.wideFromDeviceEuler),
+    height: readFloat32List(segments, liveCalibration, LIVE_CALIBRATION_POINTER_FIELDS.height),
   };
 }
 
@@ -177,22 +220,18 @@ function readStructPointer(
   segmentIndex: number,
   pointerOffset: number,
 ): (StructRef & { segmentIndex: number }) | null {
-  const segment = segments[segmentIndex];
-  const raw = readUint64(segment.bytes, pointerOffset);
-  if (raw === 0n) return null;
-  if ((raw & 0x3n) !== 0n) {
-    throw new Error("Unsupported far or non-struct Cap'n Proto pointer in log message.");
-  }
+  const pointer = resolvePointer(segments, segmentIndex, pointerOffset);
+  if (!pointer || (pointer.raw & 3n) !== 0n) return null;
+  const { raw, segment, offset: dataOffset } = pointer;
 
-  const offsetWords = signed30(Number((raw >> 2n) & 0x3fffffffn));
   const dataWords = Number((raw >> 32n) & 0xffffn);
   const pointerCount = Number((raw >> 48n) & 0xffffn);
-  const dataOffset = pointerOffset + WORD_SIZE + offsetWords * WORD_SIZE;
+  if (!containsBytes(segment, dataOffset, (dataWords + pointerCount) * WORD_SIZE)) return null;
   const pointerSectionOffset = dataOffset + dataWords * WORD_SIZE;
 
   return {
     segment,
-    segmentIndex,
+    segmentIndex: pointer.segmentIndex,
     dataOffset,
     pointerOffset: pointerSectionOffset,
     dataWords,
@@ -200,12 +239,15 @@ function readStructPointer(
   };
 }
 
-function readFloat32List(ref: StructRef & { segmentIndex: number }, pointerIndex: number): number[] {
+function readFloat32List(segments: SegmentData[], ref: StructRef & { segmentIndex: number }, pointerIndex: number): number[] {
   if (pointerIndex >= ref.pointerCount) return [];
-  const list = readListPointer(ref.segment, pointerFieldOffset(ref, pointerIndex));
+  const list = readListPointer(segments, ref.segmentIndex, pointerFieldOffset(ref, pointerIndex));
   if (!list) return [];
   if (list.elementSize !== 4) {
     throw new Error(`Expected Float32 list, got Cap'n Proto element size ${list.elementSize}.`);
+  }
+  if (!containsBytes(list.segment, list.offset, list.elementCount * 4)) {
+    throw new Error("Float32 list exceeds its Cap'n Proto segment.");
   }
 
   const view = new DataView(list.segment.bytes.buffer, list.segment.bytes.byteOffset, list.segment.bytes.byteLength);
@@ -216,22 +258,51 @@ function readFloat32List(ref: StructRef & { segmentIndex: number }, pointerIndex
   return values;
 }
 
-function readListPointer(segment: SegmentData, pointerOffset: number): ListRef | null {
-  const raw = readUint64(segment.bytes, pointerOffset);
-  if (raw === 0n) return null;
-  if ((raw & 0x3n) !== 1n) {
-    throw new Error("Unsupported non-list Cap'n Proto pointer in liveCalibration.");
-  }
-
-  const offsetWords = signed30(Number((raw >> 2n) & 0x3fffffffn));
-  const elementSize = Number((raw >> 32n) & 0x7n);
-  const elementCount = Number((raw >> 35n) & 0x1fffffffn);
+function readListPointer(segments: SegmentData[], segmentIndex: number, pointerOffset: number): (ListRef & { segmentIndex: number }) | null {
+  const pointer = resolvePointer(segments, segmentIndex, pointerOffset);
+  if (!pointer || (pointer.raw & 3n) !== 1n) return null;
+  const { raw } = pointer;
   return {
-    segment,
-    offset: pointerOffset + WORD_SIZE + offsetWords * WORD_SIZE,
-    elementSize,
-    elementCount,
+    segment: pointer.segment,
+    segmentIndex: pointer.segmentIndex,
+    offset: pointer.offset,
+    elementSize: Number((raw >> 32n) & 7n),
+    elementCount: Number(raw >> 35n),
   };
+}
+
+function resolvePointer(segments: SegmentData[], segmentIndex: number, pointerOffset: number) {
+  let segment = segments[segmentIndex];
+  if (!segment || !containsBytes(segment, pointerOffset, WORD_SIZE)) return null;
+  let raw = readUint64(segment.bytes, pointerOffset);
+  if ((raw & 3n) === 2n) {
+    const doubleFar = (raw & 4n) !== 0n;
+    segmentIndex = Number(raw >> 32n);
+    segment = segments[segmentIndex];
+    if (!segment) return null;
+    pointerOffset = farPointerOffset(segment, raw);
+    if (!containsBytes(segment, pointerOffset, doubleFar ? 2 * WORD_SIZE : WORD_SIZE)) return null;
+    raw = readUint64(segment.bytes, pointerOffset);
+    if (doubleFar) {
+      if ((raw & 7n) !== 2n) return null;
+      const tag = readUint64(segment.bytes, pointerOffset + WORD_SIZE);
+      segmentIndex = Number(raw >> 32n);
+      segment = segments[segmentIndex];
+      if (!segment) return null;
+      return { raw: tag, segment, segmentIndex, offset: farPointerOffset(segment, raw) };
+    }
+  }
+  if (raw === 0n) return null;
+  const offsetWords = signed30(Number((raw >> 2n) & 0x3fffffffn));
+  return { raw, segment, segmentIndex, offset: pointerOffset + WORD_SIZE + offsetWords * WORD_SIZE };
+}
+
+function farPointerOffset(segment: SegmentData, raw: bigint): number {
+  return segment.offset + Number((raw >> 3n) & 0x1fffffffn) * WORD_SIZE;
+}
+
+function containsBytes(segment: SegmentData, offset: number, length: number): boolean {
+  return offset >= segment.offset && offset + length <= segment.offset + segment.lengthWords * WORD_SIZE;
 }
 
 function readUint64(bytes: Uint8Array, byteOffset: number): bigint {

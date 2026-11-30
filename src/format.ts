@@ -1,6 +1,12 @@
-import { CALIBRATION_LIMITS } from "./constants";
+import { CALIBRATION_LIMITS, SUNNYPILOT_CAMERA_OFFSET_LIMIT_METERS } from "./constants";
 import type { CalibrationMessage } from "./capnp";
 import type { RouteInfo } from "./routes";
+
+export function cameraOffsetWarning(offset: number | null): string | null {
+  const limit = SUNNYPILOT_CAMERA_OFFSET_LIMIT_METERS;
+  if (offset === null || Math.abs(offset) <= limit) return null;
+  return `CameraOffset was ${offset} m at route start, outside the sunnypilot setting range of −${limit} to +${limit} m.`;
+}
 
 export function radiansToDegrees(value: number): number {
   return (value * 180) / Math.PI;

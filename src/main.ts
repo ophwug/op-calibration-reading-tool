@@ -1,7 +1,7 @@
 import "./styles.css";
 import { completeAuthCallback, isSignedIn, setAccessToken, signOut } from "./auth";
-import { CALIBRATION_LIMITS, COMMA_DEVICE_MOUNT_INSTALLATION_SEARCH_URL, COMMA_JWT_PORTAL_URL, COMMA_REPLACEMENT_MOUNTS_URL, DASHCAM_MOUNT_REMOVAL_SEARCH_URL, GITHUB_REPO_URL, MOUNT_INSTALL_TEMPLATES_URL, OPENPILOT_MASTER_SOURCES, REPLACEMENT_MOUNT_ADHESIVE_URL } from "./constants";
-import { adjustmentHint, formatAngle, formatDegrees, formatDetectedVehicle, formatLogMonoTime, pitchDirection, yawCorrectionDirection, yawDirection, deviceLimitKey } from "./format";
+import { CALIBRATION_LIMITS, COMMA_DEVICE_MOUNT_INSTALLATION_SEARCH_URL, COMMA_JWT_PORTAL_URL, COMMA_REPLACEMENT_MOUNTS_URL, DASHCAM_MOUNT_REMOVAL_SEARCH_URL, GITHUB_REPO_URL, MOUNT_INSTALL_TEMPLATES_URL, OPENPILOT_MASTER_SOURCES, REPLACEMENT_MOUNT_ADHESIVE_URL, SUNNYPILOT_CAMERA_OFFSET_REPORT_URL } from "./constants";
+import { adjustmentHint, cameraOffsetWarning, formatAngle, formatDegrees, formatDetectedVehicle, formatLogMonoTime, pitchDirection, yawCorrectionDirection, yawDirection, deviceLimitKey } from "./format";
 import { buildRouteShareUrl, parseRouteInput, routeInputFromUrl } from "./routeInput";
 import { scanRouteForFirstValidCalibration, scanRouteForInvalidCalibration, type CalibrationScanResult } from "./scan";
 
@@ -194,6 +194,8 @@ async function submitRoute(routeInput: string, mode: ScanMode, options: { update
       }
     });
     renderResult(result);
+    const offsetWarning = cameraOffsetWarning(result.routeStartCameraOffset);
+    if (offsetWarning) statusText.textContent += ` ${offsetWarning}`;
     restoreCurrentAnchor();
     void loadQcameraPreview(result, renderGeneration).then(restoreCurrentAnchor);
   } catch (error) {
@@ -329,12 +331,23 @@ function renderResult(result: CalibrationScanResult): void {
     : isQuick
       ? `${result.segment} after scanning ${result.scannedSegments} ${logFileKind(result.logSource)} segment(s)`
     : `${result.segment} after scanning ${result.scannedSegments} ${logFileKind(result.logSource)} segment(s)`;
-  const toleranceMarkup = renderToleranceVisualization(message, result.routeInfo, "Tolerance landing");
+  const offsetWarning = cameraOffsetWarning(result.routeStartCameraOffset);
+  const checkCameraOffset = result.routeStartCameraOffset === null && (yaw <= limits.yawMinRad || yaw >= limits.yawMaxRad);
+  const offsetReportLink = `<a href="${SUNNYPILOT_CAMERA_OFFSET_REPORT_URL}" target="_blank" rel="noreferrer">sunnypilot report and workaround</a>`;
+  const cameraOffsetMarkup = offsetWarning
+    ? `<section class="scan-warning">
+        <h3>Check camera offset before remounting</h3>
+        <p>${offsetWarning} Check the device’s current setting while parked. If you correct it, scan a new route. See the ${offsetReportLink}.</p>
+      </section>`
+    : checkCameraOffset
+      ? `<p>Camera offset is unavailable in the scanned logs. If you use sunnypilot and see an unstable green path, check <code>CameraOffset</code> before remounting. See the ${offsetReportLink}.</p>`
+      : "";
+  const toleranceMarkup = renderToleranceVisualization(message, result.routeInfo, "Tolerance landing", Boolean(offsetWarning));
   const readFailuresMarkup = result.readFailures.length > 0 ? renderReadFailures(result) : "";
   const qcameraPreviewMarkup = renderQcameraPreview(result);
   const previousValidMarkup =
     isInvalid && result.previousValid
-      ? renderPreviousValid(result.previousValid, result.routeInfo)
+      ? renderPreviousValid(result.previousValid, result.routeInfo, Boolean(offsetWarning))
       : isInvalid
         ? `<section class="previous-valid"><h3>Previous valid calibration</h3><p class="muted">No valid calibration was seen before this invalid event in the scanned logs.</p></section>`
         : "";
@@ -348,6 +361,7 @@ function renderResult(result: CalibrationScanResult): void {
       </div>
       <span class="badge ${resultBadgeClass}">${resultBadge}</span>
     </div>
+    ${cameraOffsetMarkup}
     <dl class="result-list">
       <div><dt>Route</dt><dd><code>${escapeHtml(result.routeName)}</code></dd></div>
       <div><dt>Segment</dt><dd>${segmentText}</dd></div>
@@ -355,6 +369,7 @@ function renderResult(result: CalibrationScanResult): void {
       <div><dt>Status</dt><dd>${message.statusName} (${message.calPerc}% complete, ${message.validBlocks} valid blocks)</dd></div>
       <div><dt>Device tolerance</dt><dd>${limits.label}</dd></div>
       <div><dt>Roll / pitch / yaw</dt><dd>${formatAngle(roll)} / ${formatAngle(pitch)} / ${formatAngle(yaw)}</dd></div>
+      ${result.routeStartCameraOffset !== null ? `<div><dt>Camera offset at route start</dt><dd>${result.routeStartCameraOffset} m</dd></div>` : ""}
       <div><dt>Spread</dt><dd>${message.rpyCalibSpread.map(formatAngle).join(" / ") || "n/a"}</dd></div>
       <div><dt>Height</dt><dd>${message.height.length ? `${message.height[0].toFixed(2)} m` : "n/a"}</dd></div>
       <div><dt>Log mono time</dt><dd>${formatLogMonoTime(message.logMonoTime)}</dd></div>
@@ -372,7 +387,7 @@ function logFileKind(source: CalibrationScanResult["logSource"]): "qlog" | "rlog
   return source === "qlogs" ? "qlog" : "rlog";
 }
 
-function renderToleranceVisualization(message: NonNullable<CalibrationScanResult["message"]>, routeInfo: CalibrationScanResult["routeInfo"], title: string): string {
+function renderToleranceVisualization(message: NonNullable<CalibrationScanResult["message"]>, routeInfo: CalibrationScanResult["routeInfo"], title: string, hasCameraOffsetWarning: boolean): string {
   const limitKey = deviceLimitKey(routeInfo);
   const limits = CALIBRATION_LIMITS[limitKey];
   return `
@@ -390,9 +405,9 @@ function renderToleranceVisualization(message: NonNullable<CalibrationScanResult
         minLabel: `${formatDegrees(limits.yawMaxRad)} left`,
         zeroLabel: "0° center",
         maxLabel: `${formatDegrees(limits.yawMinRad)} right`,
-        hint: renderYawAdjustmentHint(message.rpyCalib[2]),
+        hint: hasCameraOffsetWarning ? "" : renderYawAdjustmentHint(message.rpyCalib[2]),
         reverseAxis: true,
-        motion: renderYawMotionVisual(message.rpyCalib[2], limitKey),
+        motion: hasCameraOffsetWarning ? undefined : renderYawMotionVisual(message.rpyCalib[2], limitKey),
       })}
     </section>
   `;
@@ -428,7 +443,7 @@ function renderToleranceRow(
         <span class="tolerance-zero-label" style="left: ${zeroPercent}%">${axisLabels.zeroLabel}</span>
         <span>${axisLabels.maxLabel}</span>
       </div>
-      <p class="tolerance-hint">${axisLabels.hint}</p>
+      ${axisLabels.hint ? `<p class="tolerance-hint">${axisLabels.hint}</p>` : ""}
       ${axisLabels.motion ?? ""}
     </div>
   `;
@@ -514,7 +529,7 @@ function renderC4YawMotionArrow(direction: "left" | "right" | "center"): string 
   `;
 }
 
-function renderPreviousValid(previous: NonNullable<CalibrationScanResult["previousValid"]>, routeInfo: CalibrationScanResult["routeInfo"]): string {
+function renderPreviousValid(previous: NonNullable<CalibrationScanResult["previousValid"]>, routeInfo: CalibrationScanResult["routeInfo"], hasCameraOffsetWarning: boolean): string {
   const message = previous.message;
   const roll = message.rpyCalib[0];
   const pitch = message.rpyCalib[1];
@@ -528,7 +543,7 @@ function renderPreviousValid(previous: NonNullable<CalibrationScanResult["previo
         <div><dt>Roll / pitch / yaw</dt><dd>${formatAngle(roll)} / ${formatAngle(pitch)} / ${formatAngle(yaw)}</dd></div>
         <div><dt>Log mono time</dt><dd>${formatLogMonoTime(message.logMonoTime)}</dd></div>
       </dl>
-      ${renderToleranceVisualization(message, routeInfo, "Previous valid landing")}
+      ${renderToleranceVisualization(message, routeInfo, "Previous valid landing", hasCameraOffsetWarning)}
     </section>
   `;
 }

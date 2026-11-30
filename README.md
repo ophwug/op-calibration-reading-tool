@@ -98,6 +98,18 @@ seat** that shows the device, mount, and windshield together.
   immediately before it when available. This is best for debugging routes where
   calibration changed or went bad mid-drive.
 
+## sunnypilot camera offset
+
+Both scan modes display `CameraOffset` when it is present in the route-start log
+metadata. Values outside sunnypilot’s published −0.35 to +0.35 m setting range
+trigger a warning. The offset is a snapshot from when logging began, so check the
+device’s current setting while parked and scan a new route after any change.
+
+One comma 3X owner reported that resetting a 4.0 m offset to 0.0 m cleared an
+unstable green path and a recurring 4.2° yaw warning.
+[Report and SSH workaround](https://www.reddit.com/r/Comma_ai/comments/1y87wts/comma_3x_keeps_reporting_42_yaw_after/)
+· [sunnypilot setting range](https://github.com/sunnypilot/sunnypilot/pull/1614/files)
+
 ## Current calibration tolerances
 
 As of the current openpilot `master` code checked on 2026-05-13, calibration is
